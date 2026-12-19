@@ -16,6 +16,9 @@
 #                                    plus ALL images if `base_image` changed
 #                                    (cascade for derived images).
 # pull_request builds but never pushes/publishes.
+#
+# An image directory holding smoke.sh has it run in the built image, on each
+# platform, and a failure stops the image being tagged.
 
 on:
   workflow_call:
@@ -67,8 +70,11 @@ jobs:
             if [[ -z "${base}" || "${base}" == "0000000000000000000000000000000000000000" ]]; then
               images=$(all)
             else
+              # A deleted image's paths still show in the diff; keep only
+              # directories that exist at this commit.
               changed=$(git diff --name-only "${base}" "${{ github.sha }}" -- "${root}/" \
-                        | awk -F/ -v r="${root}" '$1==r {print $2}' | sort -u)
+                        | awk -F/ -v r="${root}" '$1==r {print $2}' | sort -u \
+                        | while read -r name; do if [[ -d "${root}/${name}" ]]; then echo "${name}"; fi; done)
               # Cascade: a base-image change rebuilds all derived images.
               if echo "${changed}" | grep -qx "${{ inputs.base_image }}"; then
                 images=$(all)
@@ -142,6 +148,26 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}-${{ steps.platform.outputs.spec }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ steps.platform.outputs.spec }}
           outputs: type=image,name=${{ steps.image.outputs.ref }},push-by-digest=${{ env.PUSH }},name-canonical=true,push=${{ env.PUSH }}
+
+      # The same builder answers from its own cache, so this only exports the image.
+      - name: Load for smoke test
+        if: hashFiles(format('{0}/{1}/smoke.sh', inputs.images_root, matrix.image)) != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.images_root }}/${{ matrix.image }}
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ steps.platform.outputs.spec }}
+          load: true
+          tags: smoke:local
+
+      # A login shell, as a workspace terminal is, so profile.d PATH wiring is tested too.
+      - name: Smoke test
+        if: hashFiles(format('{0}/{1}/smoke.sh', inputs.images_root, matrix.image)) != ''
+        shell: bash
+        env:
+          SCRIPT: ${{ github.workspace }}/${{ inputs.images_root }}/${{ matrix.image }}/smoke.sh
+        run: docker run --rm --entrypoint /bin/bash -v "${SCRIPT}:/tmp/smoke.sh:ro" smoke:local -l /tmp/smoke.sh
 
       - name: Export digest
         if: env.PUSH == 'true'
