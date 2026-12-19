@@ -1,4 +1,19 @@
 ---
+# Publish each Flux component as an OCI artifact, signed with cosign.
+#
+# Each subdirectory of artifact_path is one component; with artifact_path "./"
+# the whole repository is a single artifact.
+#
+# Which components run:
+#   workflow_dispatch      every component
+#   push, pull_request     the components whose directory changed, or every
+#                          component when the base commit cannot be read, as on
+#                          the first push to a new repository
+#
+# pull_request validates without publishing: every kustomization in the
+# component must build and every YAML file must parse. It needs no registry
+# and no Flux CLI, so it cannot time out downloading one. Pushes publish only
+# when the content differs from :latest.
 name: flux-publish-oci
 
 on:
@@ -31,19 +46,92 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Detect components
         id: detect
         run: |
-          if [ "${{ inputs.artifact_path }}" = "./" ]; then
-            echo 'components=[""]' >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          root="${{ inputs.artifact_path }}"
+          root="${root%/}"
+          root="${root#./}"
+
+          shopt -s nullglob
+
+          all() {
+            local dirs=("${root}"/*/)
+            ((${#dirs[@]})) || { printf '[]'; return; }
+            printf '%s\n' "${dirs[@]}" | xargs -n1 basename | jq -R . | jq -sc .
+          }
+
+          if [[ -z "${root}" || "${root}" == "." ]]; then
+            components='[""]'
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            components=$(all)
           else
-            components=$(ls -d ${{ inputs.artifact_path }}/*/ | xargs -n1 basename | jq -R -s -c 'split("\n") | map(select(. != ""))')
-            echo "components=${components}" >> "$GITHUB_OUTPUT"
+            if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+              base="${{ github.event.pull_request.base.sha }}"
+            else
+              base="${{ github.event.before }}"
+            fi
+
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              components=$(all)
+            else
+              # A deleted component's paths still show in the diff; keep only
+              # directories that exist at this commit.
+              changed=$(git diff --name-only "${base}" "${{ github.sha }}" -- "${root}/" \
+                        | awk -F/ -v r="${root}" '$1==r {print $2}' | sort -u \
+                        | while read -r name; do if [[ -d "${root}/${name}" ]]; then echo "${name}"; fi; done)
+              if [[ -n "${changed}" ]]; then
+                components=$(printf '%s\n' "${changed}" | jq -R . | jq -sc .)
+              else
+                components='[]'
+              fi
+            fi
           fi
+
+          echo "components=${components}" >> "${GITHUB_OUTPUT}"
+          echo "Components: ${components}"
+        shell: bash
+
+  validate:
+    needs: detect
+    if: github.event_name == 'pull_request' && needs.detect.outputs.components != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJSON(needs.detect.outputs.components) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate manifests
+        run: |
+          set -euo pipefail
+          path="${{ matrix.component != '' && format('{0}/{1}', inputs.artifact_path, matrix.component) || inputs.artifact_path }}"
+          status=0
+          while IFS= read -r -d '' file; do
+            if ! yq -e 'true' "${file}" >/dev/null; then
+              echo "::error file=${file}::does not parse as YAML"
+              status=1
+            fi
+          done < <(find "${path}" -path '*/.git' -prune -o \( -name '*.yaml' -o -name '*.yml' \) -print0)
+          while IFS= read -r -d '' file; do
+            dir=$(dirname "${file}")
+            if ! kubectl kustomize "${dir}" >/dev/null; then
+              echo "::error file=${file}::kustomization does not build"
+              status=1
+            fi
+          done < <(find "${path}" -path '*/.git' -prune -o -name kustomization.yaml -print0)
+          exit "${status}"
+        shell: bash
 
   publish:
     needs: detect
+    if: github.event_name != 'pull_request' && needs.detect.outputs.components != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -60,7 +148,6 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Login to GHCR
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -68,7 +155,6 @@ jobs:
           password: ${{ secrets.ghcr_token }}
 
       - name: Push OCI artifact
-        if: github.event_name != 'pull_request'
         uses: controlplaneio-fluxcd/distribution/actions/push@ff8184d78469c742ad5231badbc016341bf68ce9 # v2.10.0
         id: push
         with:
@@ -77,7 +163,7 @@ jobs:
           diff-tag: latest # Only push if different from :latest
 
       - name: Sign artifact
-        if: github.event_name != 'pull_request' && steps.push.outputs.pushed == 'true'
+        if: steps.push.outputs.pushed == 'true'
         run: |
           for attempt in 1 2 3; do
             if cosign sign --yes "$DIGEST_URL"; then
@@ -90,9 +176,3 @@ jobs:
           exit 1
         env:
           DIGEST_URL: ${{ steps.push.outputs.digest-url }}
-
-      - name: Validate artifact (PR only)
-        if: github.event_name == 'pull_request'
-        run: |
-          echo "::notice::PR validation - ${{ matrix.component != '' && matrix.component || 'root' }} artifact build successful"
-          flux push artifact oci://localhost:5000/test:pr --path="${{ matrix.component != '' && format('{0}/{1}', inputs.artifact_path, matrix.component) || inputs.artifact_path }}" || true
