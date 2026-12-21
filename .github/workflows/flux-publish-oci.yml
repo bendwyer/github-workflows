@@ -155,7 +155,7 @@ jobs:
           password: ${{ secrets.ghcr_token }}
 
       - name: Push OCI artifact
-        uses: controlplaneio-fluxcd/distribution/actions/push@ff8184d78469c742ad5231badbc016341bf68ce9 # v2.10.0
+        uses: controlplaneio-fluxcd/distribution/actions/push@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
         id: push
         with:
           repository: ${{ inputs.oci_repo }}${{ matrix.component != '' && format('/{0}', matrix.component) || '' }}
