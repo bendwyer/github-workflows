@@ -212,7 +212,7 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Download digests
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.images }}-*
