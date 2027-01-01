@@ -11,9 +11,10 @@
 #                          the first push to a new repository
 #
 # pull_request validates without publishing: every kustomization in the
-# component must build and every YAML file must parse. It needs no registry
-# and no Flux CLI, so it cannot time out downloading one. Pushes publish only
-# when the content differs from :latest.
+# component must build and every YAML file must parse. That needs no registry
+# and no Flux CLI, so it cannot time out downloading one. A component that
+# carries code can add a test.sh, which must pass too. Pushes publish only when
+# the content differs from :latest.
 name: flux-publish-oci
 
 on:
@@ -127,6 +128,15 @@ jobs:
             fi
           done < <(find "${path}" -path '*/.git' -prune -o -name kustomization.yaml -print0)
           exit "${status}"
+        shell: bash
+
+      - name: Run the component's tests
+        run: |
+          set -euo pipefail
+          path="${{ matrix.component != '' && format('{0}/{1}', inputs.artifact_path, matrix.component) || inputs.artifact_path }}"
+          if [[ -f "${path}/test.sh" ]]; then
+            bash "${path}/test.sh"
+          fi
         shell: bash
 
   publish:
